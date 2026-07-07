@@ -18,7 +18,7 @@
 - ✅ oss
 - ✅ announcement post
 
-improve pricing? better converting page
+Improve pricing? better converting page
 
 Figure out how to make this a thriving ecosystem
 
