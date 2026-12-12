@@ -1,6 +1,11 @@
 import { handleOwnerEndpoint } from "./owner";
 import { handleRepoEndpoint } from "./repo";
-import { type Env, authMiddleware, getUser } from "./auth";
+import {
+  type Env,
+  ADMIN_GITHUB_ID,
+  authMiddleware,
+  getSessionFromCookie,
+} from "./auth";
 import { handleStripeWebhook } from "./stripe";
 import { handleDashboard } from "./dashboard";
 import { handleThreads } from "./threads";
@@ -34,8 +39,8 @@ export default {
 
     // Handle analytics
     if (url.pathname === "/analytics" && request.method === "GET") {
-      const user = await getUser(request, env);
-      if (user.currentUser?.login === "janwilmake") {
+      const { user } = await getSessionFromCookie(request, env);
+      if (user?.id === ADMIN_GITHUB_ID) {
         return handleAnalytics(request, env);
       }
       return new Response("Unauthorized, only janwilmake has access", {
@@ -45,8 +50,8 @@ export default {
 
     // Handle socials
     if (url.pathname === "/socials") {
-      const user = await getUser(request, env);
-      if (user.currentUser?.login === "janwilmake") {
+      const { user } = await getSessionFromCookie(request, env);
+      if (user?.id === ADMIN_GITHUB_ID) {
         return handleSocials(request, env);
       }
       return new Response("Unauthorized, only janwilmake has access", {

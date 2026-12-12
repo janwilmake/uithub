@@ -1,4 +1,10 @@
-import { type Env, getUser, createUnauthorizedResponse } from "./auth";
+import {
+  type Env,
+  createUnauthorizedResponse,
+  escapeHtml,
+  getUser
+} from "./auth";
+import { refusePrivate } from "./repo";
 import { stringify } from "yaml";
 
 // ==================== TYPES ====================
@@ -563,7 +569,7 @@ function generateThreadsHTML(
           name="q" 
           class="search-input" 
           placeholder="Search ${typeLabel.toLowerCase()}..." 
-          value="${query || ""}"
+          value="${escapeHtml(query || "")}"
         >
         <button type="submit" class="search-btn">Search</button>
       </form>
@@ -580,7 +586,7 @@ function generateThreadsHTML(
     ${
       response.items.length === 0
         ? `<div class="empty-state">No ${typeLabel.toLowerCase()} found${
-            query ? ` matching "${query}"` : ""
+            query ? ` matching "${escapeHtml(query)}"` : ""
           }.</div>`
         : `
     <div class="thread-list">
@@ -600,7 +606,7 @@ function generateThreadsHTML(
           </div>
           <div class="thread-title">${escapeHtml(item.title)}</div>
           <div class="thread-meta">
-            <span>by @${item.author.login}</span>
+            <span>by @${escapeHtml(item.author.login)}</span>
             <span>${new Date(item.createdAt).toLocaleDateString()}</span>
             ${
               item.reactions.totalCount > 0
@@ -669,16 +675,6 @@ function generateThreadsHTML(
 </html>`;
 }
 
-function escapeHtml(text: string): string {
-  const div = { textContent: text } as any;
-  return div.textContent
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
-
 function generateThreadsMarkdown(
   owner: string,
   repo: string,
@@ -733,7 +729,10 @@ export async function handleThreads(
     return new Response("Invalid thread type", { status: 400 });
   }
 
-  const { currentUser, githubAccessToken } = await getUser(request, env);
+  const { currentUser, githubAccessToken, sessionScopes } = await getUser(
+    request,
+    env
+  );
 
   if (!currentUser) {
     const acceptHeader = request.headers.get("Accept") || "";
@@ -747,6 +746,15 @@ export async function handleThreads(
     }
     return createUnauthorizedResponse(url);
   }
+
+  const refused = await refusePrivate(
+    request,
+    owner,
+    repo,
+    sessionScopes,
+    githubAccessToken
+  );
+  if (refused) return refused;
 
   const page = parseInt(url.searchParams.get("page") || "1", 10);
   const query = url.searchParams.get("q") || null;

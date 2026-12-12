@@ -90,7 +90,9 @@ export class SocialsDO extends DurableObject<Env> {
   }
 
   async alarm() {
-    console.log("[SocialsDO] Alarm triggered, processing users...");
+    console.log("[SocialsDO] paused, nothing is looked up");
+    return;
+
 
     try {
       // First, check any running tasks for completion
@@ -1194,6 +1196,8 @@ export async function handleSocials(
   request: Request,
   env: Env,
 ): Promise<Response> {
+  return new Response("Paused", { status: 503 });
+
   const url = new URL(request.url);
   const id = env.SOCIALS_DO.idFromName("global");
   const stub = env.SOCIALS_DO.get(id);

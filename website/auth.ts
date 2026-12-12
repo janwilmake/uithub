@@ -110,6 +110,8 @@ export interface Env {
   STRIPE_PAYMENT_LINK_ID: string;
   STRIPE_WEBHOOK_SIGNING_SECRET: string;
   PARALLEL_API_KEY: string;
+  /** Encrypts the cookies: at least 32 random characters (wrangler secret put SESSION_SECRET) */
+  SESSION_SECRET: string;
   KV: KVNamespace;
   ANALYTICS_DO: DurableObjectNamespace<import("./analytics").AnalyticsDO>;
   SOCIALS_DO: DurableObjectNamespace<import("./socials").SocialsDO>;
@@ -121,6 +123,8 @@ export interface UserAccount {
   profile_picture: string;
   private_granted: boolean;
   premium: boolean;
+  /** Stripe events already credited, newest last */
+  stripe_events?: string[];
 }
 
 // ==================== KV HELPERS ====================
@@ -173,6 +177,19 @@ export async function getAccessTokenData(
 ): Promise<AccessToken | null> {
   const data = await env.KV.get(`access_token_${token}`, "json");
   return data as AccessToken | null;
+}
+
+/** Access given to an app before the user pressed "Revoke Access" no longer counts */
+export async function isRevoked(
+  userId: string,
+  clientId: string,
+  madeAt: number,
+  env: Env
+): Promise<boolean> {
+  return (
+    madeAt <=
+    Number((await env.KV.get(`revoked_access_${userId}_${clientId}`)) || 0)
+  );
 }
 
 export async function getUserAccount(
@@ -293,35 +310,143 @@ async function verifyCodeChallenge(
 function parseCookies(cookieHeader: string): Record<string, string> {
   const cookies: Record<string, string> = {};
   cookieHeader.split(";").forEach((cookie) => {
-    const [name, value] = cookie.trim().split("=");
-    if (name && value) {
-      cookies[name] = decodeURIComponent(value);
+    const at = cookie.indexOf("=");
+    const name = cookie.slice(0, at).trim(),
+      value = cookie.slice(at + 1).trim();
+    if (at > 0 && name && value) {
+      try {
+        cookies[name] = decodeURIComponent(value);
+      } catch {
+        // a broken cookie is skipped
+      }
     }
   });
   return cookies;
 }
 
-export function getSessionFromCookie(request: Request): {
+// The GitHub user id that may open the admin pages
+export const ADMIN_GITHUB_ID = 97664551;
+
+const SESSION_COOKIE = "__Host-uithub_session";
+const STATE_COOKIE = "__Host-uithub_state";
+const SESSION_SECONDS = 7 * 24 * 60 * 60;
+
+const cookieHeader = (name: string, value: string, maxAge: number): string =>
+  `${name}=${value}; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}; Path=/`;
+
+async function cookieKey(env: Env): Promise<CryptoKey> {
+  if (typeof env.SESSION_SECRET !== "string" || env.SESSION_SECRET.length < 32)
+    throw new Error("SESSION_SECRET is not set");
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`uithub-cookie-v1:${env.SESSION_SECRET}`)
+  );
+  return crypto.subtle.importKey("raw", digest, "AES-GCM", false, [
+    "encrypt",
+    "decrypt"
+  ]);
+}
+
+/** Encrypts data for a cookie. Only this server can read or make the value. */
+export async function seal(
+  kind: "session" | "state",
+  data: object,
+  seconds: number,
+  env: Env
+): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const text = new TextEncoder().encode(
+    JSON.stringify({ ...data, exp: Date.now() + seconds * 1000 })
+  );
+  const box = new Uint8Array(
+    await crypto.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv,
+        additionalData: new TextEncoder().encode(kind)
+      },
+      await cookieKey(env),
+      text
+    )
+  );
+  const all = new Uint8Array(12 + box.length);
+  all.set(iv);
+  all.set(box, 12);
+  let raw = "";
+  for (const b of all) raw += String.fromCharCode(b);
+  return btoa(raw).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+
+async function unseal(
+  kind: "session" | "state",
+  value: string | undefined,
+  env: Env
+): Promise<any | null> {
+  if (!value) return null;
+  try {
+    const all = Uint8Array.from(
+      atob(value.replace(/-/g, "+").replace(/_/g, "/")),
+      (c) => c.charCodeAt(0)
+    );
+    const text = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: all.slice(0, 12),
+        additionalData: new TextEncoder().encode(kind)
+      },
+      await cookieKey(env),
+      all.slice(12)
+    );
+    const data = JSON.parse(new TextDecoder().decode(text));
+    return typeof data.exp === "number" && Date.now() < data.exp ? data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Redirects after login and logout stay on this site. */
+function ownAddress(url: URL, target: string | null | undefined): string {
+  try {
+    const to = new URL(target || "/", url.origin);
+    return to.origin === url.origin ? to.href : `${url.origin}/`;
+  } catch {
+    return `${url.origin}/`;
+  }
+}
+
+async function sealSession(
+  userData: any,
+  accessToken: string,
+  scopes: string,
+  env: Env
+): Promise<string> {
+  const user = {
+    id: userData.id,
+    login: userData.login,
+    avatar_url: userData.avatar_url
+  };
+  return seal("session", { user, accessToken, scopes }, SESSION_SECONDS, env);
+}
+
+export async function getSessionFromCookie(
+  request: Request,
+  env: Env
+): Promise<{
   accessToken: string | null;
   user: any | null;
   scopes: string;
-} {
-  const cookies = parseCookies(request.headers.get("Cookie") || "");
-  const sessionToken = cookies.session;
-  if (!sessionToken) return { accessToken: null, user: null, scopes: "" };
-  try {
-    const bytes = Uint8Array.from(atob(sessionToken), c => c.charCodeAt(0));
-    const sessionData = JSON.parse(new TextDecoder().decode(bytes));
-    if (Date.now() > sessionData.exp)
-      return { accessToken: null, user: null, scopes: "" };
-    return {
-      accessToken: sessionData.accessToken,
-      user: sessionData.user,
-      scopes: sessionData.scopes || ""
-    };
-  } catch {
-    return { accessToken: null, user: null, scopes: "" };
-  }
+}> {
+  const data = await unseal(
+    "session",
+    parseCookies(request.headers.get("Cookie") || "")[SESSION_COOKIE],
+    env
+  );
+  if (!data) return { accessToken: null, user: null, scopes: "" };
+  return {
+    accessToken: data.accessToken,
+    user: data.user,
+    scopes: data.scopes || ""
+  };
 }
 
 export function getBearerToken(request: Request): string | null {
@@ -406,7 +531,7 @@ async function handleClientRegistration(
     client_id: clientId,
     client_secret: clientSecret,
     redirect_uris,
-    client_name: client_name || "Unknown Client",
+    client_name: String(client_name || "Unknown Client").slice(0, 200),
     created_at: Date.now()
   };
 
@@ -744,8 +869,23 @@ function generateConsentScreenHTML(context: {
 </html>`;
 }
 
-function escapeHtml(str: string): string {
-  return str
+/** JSON for inside a <script> element */
+export function safeJson(value: unknown): string {
+  return (JSON.stringify(value) ?? "null").replace(/</g, "\\u003c");
+}
+
+export function escapeDeep(value: any): any {
+  if (typeof value === "string") return escapeHtml(value);
+  if (Array.isArray(value)) return value.map(escapeDeep);
+  if (value && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value).map(([k, v]) => [k, escapeDeep(v)])
+    );
+  return value;
+}
+
+export function escapeHtml(str: unknown): string {
+  return String(str ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -795,6 +935,9 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
     resource = url.searchParams.get("resource");
   }
 
+  const asked = scope.split(/[\s,]+/);
+  scope = ["read", "repo"].filter((x) => asked.includes(x)).join(" ") || "read";
+
   if (!clientId || !redirectUri || responseType !== "code") {
     return new Response("Invalid authorization request", { status: 400 });
   }
@@ -808,7 +951,7 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
     return new Response("Invalid redirect_uri", { status: 400 });
   }
 
-  const session = getSessionFromCookie(request);
+  const session = await getSessionFromCookie(request, env);
 
   // User is logged in
   if (session.accessToken && session.user) {
@@ -893,8 +1036,14 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
     resource: resource || undefined
   };
 
-  const stateString = btoa(JSON.stringify(oauthState));
-  const isLocalhost = url.hostname === "localhost";
+  // Only a random value goes through GitHub; the rest stays in the sealed cookie
+  const stateString = generateRandomString(32);
+  const stateCookie = await seal(
+    "state",
+    { ...oauthState, state: stateString },
+    600,
+    env
+  );
 
   const githubUrl = new URL("https://github.com/login/oauth/authorize");
   githubUrl.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
@@ -908,14 +1057,31 @@ async function handleAuthorize(request: Request, env: Env): Promise<Response> {
     status: 302,
     headers: {
       Location: githubUrl.toString(),
-      "Set-Cookie": `oauth_state=${encodeURIComponent(stateString)}; HttpOnly;${
-        isLocalhost ? "" : " Secure;"
-      } SameSite=Lax; Max-Age=600; Path=/`
+      "Set-Cookie": cookieHeader(STATE_COOKIE, stateCookie, 600)
     }
   });
 }
 
 // ==================== OAUTH TOKEN ENDPOINT ====================
+
+function getBasicClient(
+  request: Request
+): { id: string; secret: string } | null {
+  const [kind, value] = (request.headers.get("Authorization") || "")
+    .trim()
+    .split(/\s+/);
+  if (kind.toLowerCase() !== "basic" || !value) return null;
+  try {
+    const text = atob(value),
+      at = text.indexOf(":");
+    const part = (x: string) => decodeURIComponent(x.replace(/\+/g, " "));
+    return at > 0
+      ? { id: part(text.slice(0, at)), secret: part(text.slice(at + 1)) }
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 async function handleToken(request: Request, env: Env): Promise<Response> {
   if (request.method !== "POST") {
@@ -955,8 +1121,14 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
 
   const code = body.code;
   const redirectUri = body.redirect_uri;
-  const clientId = body.client_id;
-  const clientSecret = body.client_secret;
+  const basic = getBasicClient(request);
+  if (basic && body.client_id && body.client_id !== basic.id) {
+    return withCors(
+      Response.json({ error: "invalid_client" }, { status: 401 })
+    );
+  }
+  const clientId = basic?.id || body.client_id;
+  const clientSecret = basic?.secret || body.client_secret;
   const codeVerifier = body.code_verifier;
 
   if (!code || !redirectUri || !clientId) {
@@ -997,6 +1169,18 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
     );
   }
 
+  if (!clientSecret && !authCode.code_challenge) {
+    return withCors(
+      Response.json(
+        {
+          error: "invalid_client",
+          error_description: "client_secret or PKCE required"
+        },
+        { status: 401 }
+      )
+    );
+  }
+
   if (authCode.client_id !== clientId) {
     return withCors(
       Response.json(
@@ -1015,7 +1199,15 @@ async function handleToken(request: Request, env: Env): Promise<Response> {
     );
   }
 
-  if (Date.now() > authCode.expires_at) {
+  if (
+    Date.now() > authCode.expires_at ||
+    (await isRevoked(
+      authCode.user_id,
+      clientId,
+      authCode.expires_at - 600000,
+      env
+    ))
+  ) {
     await deleteAuthorizationCode(code, env);
     return withCors(
       Response.json(
@@ -1112,8 +1304,7 @@ async function handleBrowserLogin(
   scope: string
 ): Promise<Response> {
   const url = new URL(request.url);
-  const isLocalhost = url.hostname === "localhost";
-  const redirectTo = url.searchParams.get("redirect_to") || "/";
+  const redirectTo = ownAddress(url, url.searchParams.get("redirect_to"));
   const codeVerifier = generateCodeVerifier();
   const codeChallenge = await generateCodeChallenge(codeVerifier);
   const resource = url.searchParams.get("resource");
@@ -1124,7 +1315,13 @@ async function handleBrowserLogin(
     scope,
     resource: resource || undefined
   };
-  const stateString = btoa(JSON.stringify(state));
+  const stateString = generateRandomString(32);
+  const stateCookie = await seal(
+    "state",
+    { ...state, state: stateString },
+    600,
+    env
+  );
 
   const githubUrl = new URL("https://github.com/login/oauth/authorize");
   githubUrl.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
@@ -1138,9 +1335,7 @@ async function handleBrowserLogin(
     status: 302,
     headers: {
       Location: githubUrl.toString(),
-      "Set-Cookie": `oauth_state=${encodeURIComponent(stateString)}; HttpOnly;${
-        isLocalhost ? "" : " Secure;"
-      } SameSite=Lax; Max-Age=600; Path=/`
+      "Set-Cookie": cookieHeader(STATE_COOKIE, stateCookie, 600)
     }
   });
 }
@@ -1155,17 +1350,16 @@ async function handleCallback(request: Request, env: Env): Promise<Response> {
   }
 
   const cookies = parseCookies(request.headers.get("Cookie") || "");
-  const stateCookie = cookies.oauth_state;
-
-  if (!stateCookie || stateCookie !== stateParam) {
-    return new Response("Invalid state parameter", { status: 400 });
-  }
-
-  let state: OAuthState;
-  try {
-    state = JSON.parse(atob(stateParam));
-  } catch {
+  const state: (OAuthState & { state: string }) | null = await unseal(
+    "state",
+    cookies[STATE_COOKIE],
+    env
+  );
+  if (!state && cookies[STATE_COOKIE]) {
     return new Response("Invalid state format", { status: 400 });
+  }
+  if (!state || state.state !== stateParam) {
+    return new Response("Invalid state parameter", { status: 400 });
   }
 
   const tokenResponse = await fetch(
@@ -1223,19 +1417,26 @@ async function handleCallback(request: Request, env: Env): Promise<Response> {
     }
   }
 
-  const isLocalhost = url.hostname === "localhost";
+  const sessionToken = await sealSession(
+    userData,
+    tokenData.access_token,
+    grantedScopes,
+    env
+  );
+  const setCookies = (headers: Headers) => {
+    headers.append("Set-Cookie", cookieHeader(STATE_COOKIE, "", 0));
+    headers.append(
+      "Set-Cookie",
+      "session=; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Path=/"
+    );
+    headers.append(
+      "Set-Cookie",
+      cookieHeader(SESSION_COOKIE, sessionToken, SESSION_SECONDS)
+    );
+  };
 
   if (state.clientId && state.clientRedirectUri) {
     // Create session and redirect to /authorize to show consent screen
-    const sessionData = {
-      user: userData,
-      accessToken: tokenData.access_token,
-      scopes: grantedScopes,
-      exp: Date.now() + 7 * 24 * 3600 * 1000
-    };
-    const sessionToken = btoa(
-      String.fromCharCode(...new TextEncoder().encode(JSON.stringify(sessionData)))
-    );
 
     // Build the authorize URL with all original OAuth params
     const authorizeUrl = new URL(`${url.origin}/authorize`);
@@ -1260,62 +1461,29 @@ async function handleCallback(request: Request, env: Env): Promise<Response> {
     }
 
     const headers = new Headers({ Location: authorizeUrl.toString() });
-    headers.append(
-      "Set-Cookie",
-      `oauth_state=; HttpOnly;${
-        isLocalhost ? "" : " Secure;"
-      } SameSite=Lax; Max-Age=0; Path=/`
-    );
-    headers.append(
-      "Set-Cookie",
-      `session=${sessionToken}; HttpOnly;${
-        isLocalhost ? "" : " Secure;"
-      } SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}; Path=/`
-    );
+    setCookies(headers);
 
     return new Response(null, { status: 302, headers });
   }
 
-  const sessionData = {
-    user: userData,
-    accessToken: tokenData.access_token,
-    scopes: grantedScopes,
-    exp: Date.now() + 7 * 24 * 3600 * 1000
-  };
-  const sessionToken = btoa(
-    String.fromCharCode(...new TextEncoder().encode(JSON.stringify(sessionData)))
-  );
-
-  const headers = new Headers({ Location: state.redirectTo || "/" });
-  headers.append(
-    "Set-Cookie",
-    `oauth_state=; HttpOnly;${
-      isLocalhost ? "" : " Secure;"
-    } SameSite=Lax; Max-Age=0; Path=/`
-  );
-  headers.append(
-    "Set-Cookie",
-    `session=${sessionToken}; HttpOnly;${
-      isLocalhost ? "" : " Secure;"
-    } SameSite=Lax; Max-Age=${7 * 24 * 60 * 60}; Path=/`
-  );
+  const headers = new Headers({
+    Location: ownAddress(url, state.redirectTo)
+  });
+  setCookies(headers);
 
   return new Response(null, { status: 302, headers });
 }
 
 function handleLogout(request: Request): Response {
   const url = new URL(request.url);
-  const isLocalhost = url.hostname === "localhost";
-  const redirectTo = url.searchParams.get("redirect_to") || "/";
-  return new Response(null, {
-    status: 302,
-    headers: {
-      Location: redirectTo,
-      "Set-Cookie": `session=; HttpOnly;${
-        isLocalhost ? "" : " Secure;"
-      } SameSite=Lax; Max-Age=0; Path=/`
-    }
-  });
+  const redirectTo = ownAddress(url, url.searchParams.get("redirect_to"));
+  const headers = new Headers({ Location: redirectTo });
+  headers.append("Set-Cookie", cookieHeader(SESSION_COOKIE, "", 0));
+  headers.append(
+    "Set-Cookie",
+    "session=; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Path=/"
+  );
+  return new Response(null, { status: 302, headers });
 }
 
 // ==================== WWW-AUTHENTICATE HELPER ====================
@@ -1403,7 +1571,7 @@ export async function authMiddleware(
 
 export const getUser = async (request: Request, env: Env) => {
   const bearerToken = getBearerToken(request);
-  const session = getSessionFromCookie(request);
+  const session = await getSessionFromCookie(request, env);
 
   let githubAccessToken: string | null = null;
   let currentUser: { id: number; login: string; avatar_url: string } | null =
@@ -1440,7 +1608,16 @@ export const getUser = async (request: Request, env: Env) => {
     } else {
       // OAuth access token
       const tokenData = await getAccessTokenData(bearerToken, env);
-      if (tokenData && Date.now() < tokenData.expires_at) {
+      if (
+        tokenData &&
+        Date.now() < tokenData.expires_at &&
+        !(await isRevoked(
+          tokenData.user_id,
+          tokenData.client_id,
+          tokenData.expires_at - 86400000,
+          env
+        ))
+      ) {
         githubAccessToken = tokenData.github_access_token;
         const userResponse = await fetch("https://api.github.com/user", {
           headers: {

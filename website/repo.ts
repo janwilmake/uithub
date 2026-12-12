@@ -5,7 +5,10 @@ import {
   getUserAccount,
   setUserAccount,
   createUnauthorizedResponse,
-  getUser
+  escapeHtml,
+  getBearerToken,
+  getUser,
+  safeJson
 } from "./auth";
 import {
   parseGitHubZip,
@@ -242,7 +245,7 @@ function determineResponseFormat(request: Request, url: URL): ResponseFormat {
 
 // ==================== REPO ACCESS ====================
 
-async function checkRepoAccess(
+export async function checkRepoAccess(
   owner: string,
   repo: string,
   token?: string | null
@@ -268,6 +271,31 @@ async function checkRepoAccess(
     isPrivate: data.private || false,
     default_branch: data.default_branch
   };
+}
+
+/** An app token without the "repo" scope reads no issues of private repositories */
+export async function refusePrivate(
+  request: Request,
+  owner: string,
+  repo: string,
+  scopes: string,
+  token: string | null
+): Promise<Response | null> {
+  if (
+    !getBearerToken(request) ||
+    !token ||
+    String(scopes)
+      .split(/[\s,]+/)
+      .includes("repo")
+  )
+    return null;
+  const access = await checkRepoAccess(owner, repo, token);
+  return access.exists && !access.isPrivate
+    ? null
+    : new Response(
+        "Private repository access required. Please authenticate with 'repo' scope.",
+        { status: 403 }
+      );
 }
 
 // ==================== MODAL HTML GENERATION ====================
@@ -569,8 +597,8 @@ function generateViewHTML(context: {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${title}</title>
-  <meta name="description" content="${description}" />
+  <title>${escapeHtml(title)}</title>
+  <meta name="description" content="${escapeHtml(description)}" />
   <style>
     :root {
       --bg-color: white;
@@ -1017,14 +1045,14 @@ function generateViewHTML(context: {
   </div>
 
   <script>
-    const data = ${JSON.stringify({
+    const data = ${safeJson({
       default_branch,
       tokens: totalTokens,
       totalLines,
       lazyLoad
     })};
-    const tree = ${JSON.stringify(tree)};
-    const tokenTree = ${JSON.stringify(tokenTree)};
+    const tree = ${safeJson(tree)};
+    const tokenTree = ${safeJson(tokenTree)};
 
     const copyButton = document.getElementById('copyButton');
     const buttonText = document.getElementById('buttonText');
@@ -1596,8 +1624,8 @@ export async function handleRepoEndpoint(
     privateAccessUrl,
     paymentLink,
     credit: userAccount?.credit || 0,
-    username: currentUser?.login,
-    profilePicture: currentUser?.avatar_url
+    username: currentUser ? escapeHtml(currentUser.login) : undefined,
+    profilePicture: currentUser ? escapeHtml(currentUser.avatar_url) : undefined
   };
 
   // Determine modal state

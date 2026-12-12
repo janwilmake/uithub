@@ -1,4 +1,4 @@
-import { type Env, getUser } from "./auth";
+import { type Env, escapeHtml, getUser } from "./auth";
 
 function generateProfileHTML(owner: string, repos: any[]): string {
   return `<!DOCTYPE html>
@@ -29,10 +29,10 @@ function generateProfileHTML(owner: string, repos: any[]): string {
     ${repos
       .map(
         (repo) => `
-      <a href="/${owner}/${repo.name}/tree/${repo.default_branch || "main"}">
+      <a href="/${owner}/${repo.name}/tree/${escapeHtml(repo.default_branch || "main")}">
         <div class="repo">
-          <div class="repo-name">${repo.name}</div>
-          <div class="repo-desc">${repo.description || "No description"}</div>
+          <div class="repo-name">${escapeHtml(repo.name)}</div>
+          <div class="repo-desc">${escapeHtml(repo.description || "No description")}</div>
           <div class="repo-meta">
             <span>⭐ ${repo.stargazers_count || 0}</span>
             ${

@@ -1,5 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
-import { type Env, getUser, getUserAccount } from "./auth";
+import {
+  type Env,
+  escapeDeep,
+  getUser,
+  getUserAccount,
+  safeJson,
+} from "./auth";
 
 // ==================== TYPES ====================
 
@@ -603,6 +609,7 @@ export async function logAnalytics(
 // ==================== HTML GENERATION ====================
 
 function generateAnalyticsHTML(stats: AnalyticsStats): string {
+  stats = escapeDeep(stats);
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1084,7 +1091,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
                     : ""
                 }
                 <div>
-                  <span class="list-item-name clickable" onclick="showUserRepos('${user.username}', '${user.profile_picture || ""}')">${user.username}</span>
+                  <span class="list-item-name clickable" data-user="${user.username}" data-picture="${user.profile_picture || ""}" onclick="showUserRepos(this.dataset.user, this.dataset.picture)">${user.username}</span>
                   <div style="font-size: 12px; color: #888; margin-top: 2px;">
                     Last active: ${new Date(user.last_active_date).toLocaleDateString()} ${new Date(user.last_active_date).toLocaleTimeString()}
                   </div>
@@ -1159,7 +1166,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
                     ? `<img src="${user.profile_picture}" alt="${user.username}" class="user-avatar">`
                     : ""
                 }
-                <span class="list-item-name clickable" onclick="showUserRepos('${user.username}', '${user.profile_picture || ""}')">${user.username}</span>
+                <span class="list-item-name clickable" data-user="${user.username}" data-picture="${user.profile_picture || ""}" onclick="showUserRepos(this.dataset.user, this.dataset.picture)">${user.username}</span>
                 ${user.user_premium ? '<span class="user-badge badge-premium">Premium</span>' : ""}
                 ${user.user_private_granted ? '<span class="user-badge badge-private">Private Granted</span>' : ""}
               </div>
@@ -1214,7 +1221,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
     };
 
     // Hourly chart
-    const hourlyData = ${JSON.stringify(stats.requests_by_hour)};
+    const hourlyData = ${safeJson(stats.requests_by_hour)};
     new Chart(document.getElementById('hourlyChart'), {
       type: 'bar',
       data: {
@@ -1231,7 +1238,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
     });
 
     // Daily chart
-    const dailyData = ${JSON.stringify(stats.requests_by_day)};
+    const dailyData = ${safeJson(stats.requests_by_day)};
     new Chart(document.getElementById('dailyChart'), {
       type: 'line',
       data: {
@@ -1249,7 +1256,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
     });
 
     // Unique users by day chart
-    const uniqueUsersData = ${JSON.stringify(stats.unique_users_by_day)};
+    const uniqueUsersData = ${safeJson(stats.unique_users_by_day)};
     new Chart(document.getElementById('uniqueUsersChart'), {
       type: 'line',
       data: {
@@ -1267,7 +1274,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
     });
 
     // New users by day chart
-    const newUsersData = ${JSON.stringify(stats.new_users_by_day)};
+    const newUsersData = ${safeJson(stats.new_users_by_day)};
     new Chart(document.getElementById('newUsersChart'), {
       type: 'bar',
       data: {
@@ -1305,7 +1312,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
     });
 
     // Page types chart
-    const pageData = ${JSON.stringify(stats.requests_by_page)};
+    const pageData = ${safeJson(stats.requests_by_page)};
     const pageColors = [
       '#8b5cf6', '#ec4899', '#10b981', '#f59e0b', '#3b82f6',
       '#ef4444', '#06b6d4', '#84cc16', '#f97316', '#a855f7'
@@ -1332,6 +1339,7 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
     });
 
     // Modal functions
+    const text = v => String(v).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
     function showUserRepos(username, profilePicture) {
       const modal = document.getElementById('userModal');
       const modalUserName = document.getElementById('modalUserName');
@@ -1362,10 +1370,10 @@ function generateAnalyticsHTML(stats: AnalyticsStats): string {
           modalContent.innerHTML = data.repos.map(repo => \`
             <div class="modal-repo-item">
               <div class="modal-repo-left">
-                <span class="modal-repo-name">\${repo.repo}</span>
+                <span class="modal-repo-name">\${text(repo.repo)}</span>
                 <div class="repo-actions">
-                  <a href="https://github.com/\${repo.repo}" target="_blank" class="repo-btn repo-btn-github">GitHub</a>
-                  <a href="https://uithub.com/\${repo.repo}" target="_blank" class="repo-btn repo-btn-uithub">UIThub</a>
+                  <a href="https://github.com/\${text(repo.repo)}" target="_blank" class="repo-btn repo-btn-github">GitHub</a>
+                  <a href="https://uithub.com/\${text(repo.repo)}" target="_blank" class="repo-btn repo-btn-uithub">UIThub</a>
                 </div>
               </div>
               <span class="modal-repo-count">\${repo.count.toLocaleString()}</span>

@@ -79,9 +79,17 @@ export async function handleStripeWebhook(
     const userId = client_reference_id;
     const account = await getUserAccount(userId, env);
 
+    // One credit per event, also when Stripe sends it again
+    if (account?.stripe_events?.includes(event.id)) {
+      return new Response("Payment already processed", { status: 200 });
+    }
     if (account) {
       account.credit += amount_subtotal;
       account.premium = true;
+      account.stripe_events = [
+        ...(account.stripe_events || []),
+        event.id,
+      ].slice(-100);
       await setUserAccount(userId, account, env);
     } else {
       const newAccount: UserAccount = {
@@ -90,6 +98,7 @@ export async function handleStripeWebhook(
         profile_picture: "",
         private_granted: false,
         premium: true,
+        stripe_events: [event.id],
       };
       await setUserAccount(userId, newAccount, env);
     }

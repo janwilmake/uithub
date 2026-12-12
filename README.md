@@ -98,6 +98,8 @@ This is a monorepo with three packages:
 | `cli/`     | `uithub` CLI — command-line client for fetching repo contents |
 | `skills/`  | Claude Code skill for automatic GitHub URL fetching           |
 
+The website needs a secret that encrypts its cookies: `npx wrangler secret put SESSION_SECRET --env prod` (at least 32 random characters). A new value signs everyone out.
+
 ### Website modules
 
 | File                   | Description                                                     |

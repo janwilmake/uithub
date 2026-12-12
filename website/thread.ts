@@ -1,4 +1,10 @@
-import { type Env, getUser, createUnauthorizedResponse } from "./auth";
+import {
+  type Env,
+  createUnauthorizedResponse,
+  escapeHtml,
+  getUser
+} from "./auth";
+import { refusePrivate } from "./repo";
 import { stringify } from "yaml";
 import {
   parseZipStreaming,
@@ -427,7 +433,7 @@ function generateThreadHTML(
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>#${thread.number} ${thread.title} - ${owner}/${repo}</title>
+  <title>#${thread.number} ${escapeHtml(thread.title)} - ${owner}/${repo}</title>
   <style>
     body {
       margin: 0;
@@ -597,7 +603,7 @@ function generateThreadHTML(
         }">
           ${thread.state}
         </span>
-        <span>Opened by @${thread.author.login}</span>
+        <span>Opened by @${escapeHtml(thread.author.login)}</span>
         <span>${new Date(thread.createdAt).toLocaleDateString()}</span>
         ${
           thread.reactions.totalCount > 0
@@ -627,11 +633,11 @@ function generateThreadHTML(
 
     <div class="content-section">
       <div class="author-info">
-        <img src="${thread.author.avatarUrl}" alt="${
+        <img src="${escapeHtml(thread.author.avatarUrl)}" alt="${escapeHtml(
           thread.author.login
-        }" class="avatar">
+        )}" class="avatar">
         <div>
-          <div class="author-name">@${thread.author.login}</div>
+          <div class="author-name">@${escapeHtml(thread.author.login)}</div>
           <div class="timestamp">${new Date(
             thread.createdAt
           ).toLocaleString()}</div>
@@ -654,11 +660,11 @@ function generateThreadHTML(
             (comment) => `
           <div class="comment">
             <div class="author-info">
-              <img src="${comment.author.avatarUrl}" alt="${
-                comment.author.login
-              }" class="avatar">
+              <img src="${escapeHtml(comment.author.avatarUrl)}" alt="${escapeHtml(
+          comment.author.login
+        )}" class="avatar">
               <div>
-                <div class="author-name">@${comment.author.login}</div>
+                <div class="author-name">@${escapeHtml(comment.author.login)}</div>
                 <div class="timestamp">${new Date(
                   comment.createdAt
                 ).toLocaleString()}</div>
@@ -718,15 +724,6 @@ function generateThreadHTML(
   </script>
 </body>
 </html>`;
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
 }
 
 function generateThreadMarkdown(
@@ -816,7 +813,10 @@ export async function handleThread(
     return new Response("Invalid thread type", { status: 400 });
   }
 
-  const { currentUser, githubAccessToken } = await getUser(request, env);
+  const { currentUser, githubAccessToken, sessionScopes } = await getUser(
+    request,
+    env
+  );
 
   if (!currentUser) {
     const acceptHeader = request.headers.get("Accept") || "";
@@ -830,6 +830,15 @@ export async function handleThread(
     }
     return createUnauthorizedResponse(url);
   }
+
+  const refused = await refusePrivate(
+    request,
+    owner,
+    repo,
+    sessionScopes,
+    githubAccessToken
+  );
+  if (refused) return refused;
 
   try {
     let thread: ThreadDetail;

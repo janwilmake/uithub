@@ -1,4 +1,9 @@
-import { type Env, getUser, getUserAccount } from "./auth";
+import {
+  type Env,
+  escapeHtml,
+  getSessionFromCookie,
+  getUserAccount,
+} from "./auth";
 
 interface ApiKey {
   id: string;
@@ -102,6 +107,12 @@ async function revokeClientAccess(
   const clientAccess = await getUserClientAccess(userId, env);
   const filtered = clientAccess.filter((c) => c.client_id !== clientId);
   if (filtered.length === clientAccess.length) return false;
+  // Ends the tokens and codes this app already has (see isRevoked)
+  await env.KV.put(
+    `revoked_access_${userId}_${clientId}`,
+    String(Date.now()),
+    { expirationTtl: 90000 },
+  );
   await setUserClientAccess(userId, filtered, env);
   return true;
 }
@@ -324,9 +335,9 @@ function generateDashboardHTML(context: {
   <div class="container">
     <div class="header">
       <div class="user-info">
-        <img src="${profilePicture}" alt="${username}" class="avatar">
+        <img src="${escapeHtml(profilePicture)}" alt="${escapeHtml(username)}" class="avatar">
         <div class="user-details">
-          <h1>@${username}</h1>
+          <h1>@${escapeHtml(username)}</h1>
           <p>Dashboard</p>
         </div>
       </div>
@@ -339,7 +350,7 @@ function generateDashboardHTML(context: {
     <div class="section">
       <h2>💳 Balance</h2>
       <div class="credit-display">$${(credit / 100).toFixed(2)}</div>
-      <a href="${paymentLink}" target="_blank" class="add-credit-btn">Add Credit</a>
+      <a href="${escapeHtml(paymentLink)}" target="_blank" class="add-credit-btn">Add Credit</a>
       <p style="margin-top: 12px; opacity: 0.7; font-size: 14px;">
         Private repository access costs $0.01 per request
       </p>
@@ -366,8 +377,8 @@ function generateDashboardHTML(context: {
                   (key) => `
           <div class="api-key-item">
             <div class="api-key-info">
-              <div class="api-key-name">${key.name}</div>
-              <div class="api-key-value">${key.key}</div>
+              <div class="api-key-name">${escapeHtml(key.name)}</div>
+              <div class="api-key-value">${escapeHtml(key.key)}</div>
               <div class="api-key-meta">
                 Created: ${new Date(key.created_at).toLocaleDateString()}
                 ${
@@ -380,7 +391,7 @@ function generateDashboardHTML(context: {
               </div>
             </div>
             <form method="POST" action="/dashboard/api-keys/delete" style="margin: 0;">
-              <input type="hidden" name="key_id" value="${key.id}">
+              <input type="hidden" name="key_id" value="${escapeHtml(key.id)}">
               <button type="submit" class="delete-btn">Delete</button>
             </form>
           </div>
@@ -402,10 +413,10 @@ function generateDashboardHTML(context: {
                   (client) => `
           <div class="client-item">
             <div class="client-info">
-              <div class="client-name">${client.client_name}</div>
+              <div class="client-name">${escapeHtml(String(client.client_name))}</div>
               <div class="client-meta">
-                Client ID: ${client.client_id}<br>
-                Scopes: ${client.scopes}<br>
+                Client ID: ${escapeHtml(client.client_id)}<br>
+                Scopes: ${escapeHtml(String(client.scopes))}<br>
                 Authorized: ${new Date(client.created_at).toLocaleDateString()}
                 ${
                   client.last_used
@@ -417,7 +428,7 @@ function generateDashboardHTML(context: {
               </div>
             </div>
             <form method="POST" action="/dashboard/clients/revoke" style="margin: 0;">
-              <input type="hidden" name="client_id" value="${client.client_id}">
+              <input type="hidden" name="client_id" value="${escapeHtml(client.client_id)}">
               <button type="submit" class="revoke-btn">Revoke Access</button>
             </form>
           </div>
@@ -439,7 +450,8 @@ export async function handleDashboard(
   env: Env,
 ): Promise<Response> {
   const url = new URL(request.url);
-  const { currentUser } = await getUser(request, env);
+  // Only a browser session of this site: an API key or app token opens no dashboard
+  const { user: currentUser } = await getSessionFromCookie(request, env);
 
   if (!currentUser) {
     const loginUrl = `${url.origin}/login?scope=user:email&redirect_to=/dashboard`;
